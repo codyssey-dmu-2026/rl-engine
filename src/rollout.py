@@ -1,43 +1,51 @@
 import numpy as np                         # 수치 계산
 import pandas as pd                        # 결과 표 만들기
 
-from environment import MAX_ASSET_WEIGHT, PortfolioEnv, action_to_weights   # 강화학습 환경 + 비중 변환
+from environment import MAX_ASSET_WEIGHT, PortfolioEnv, action_to_weights, rebalance   # 환경 + 비중 변환
 
 
-def build_eval_env(history_features, history_returns, eval_features, eval_returns, lookback=20):
+def build_eval_env(history_features, history_returns, eval_features, eval_returns, lookback=20,
+                   rebalance_rate=1.0):
     """평가 구간(val 또는 test)용 환경을 만든다.
 
     - 평가 첫날부터 '과거 N일 수익률'을 채우려고 직전 구간 끝의 (lookback-1)일을 앞에 붙인다.
       (붙이지 않으면 평가 구간 앞 19일을 그냥 버리게 됨. 직전 구간 값은 미래 정보가 아님)
     - 평가에서는 Safe-Guard(MDD 15% 조기종료)를 끈다: 전체 기간 성과를 같은 길이로 비교하기 위함.
       대신 summarize()가 MDD 15% 초과 여부를 따로 표시한다.
+    - rebalance_rate 는 학습 때와 같은 값을 써야 한다 (모델 메타 .json 에 기록됨).
     """
     prefix = lookback - 1                                                    # 앞에 붙일 일수
     features = pd.concat([history_features.tail(prefix), eval_features])
     returns = pd.concat([history_returns.tail(prefix), eval_returns])
-    return PortfolioEnv(features, returns, lookback=lookback, mdd_limit=10.0)
+    return PortfolioEnv(features, returns, lookback=lookback, mdd_limit=10.0, rebalance_rate=rebalance_rate)
 
 
-def build_val_env(data, lookback=20):
+def build_val_env(data, lookback=20, rebalance_rate=1.0):
     """검증 구간 평가 환경: fit 구간 끝을 앞에 붙여 val 구간을 돈다. (후보 선택용)"""
     return build_eval_env(data.fit_features, data.fit_returns,
-                          data.val_features, data.val_returns, lookback)
+                          data.val_features, data.val_returns, lookback, rebalance_rate)
 
 
-def build_test_env(data, lookback=20):
+def build_test_env(data, lookback=20, rebalance_rate=1.0):
     """테스트 구간 평가 환경: 학습 구간 끝을 앞에 붙여 test 구간을 돈다. (최종 보고용)"""
     return build_eval_env(data.train_features, data.train_returns,
-                          data.test_features, data.test_returns, lookback)
+                          data.test_features, data.test_returns, lookback, rebalance_rate)
 
 
-def predict_weights(model, obs, max_weight=MAX_ASSET_WEIGHT):
-    """학습된 PPO가 관측 obs에서 정하는 목표 비중 (합=1, 각 자산 <= 0.4).
+def predict_weights(model, obs, max_weight=MAX_ASSET_WEIGHT, rebalance_rate=1.0, n_assets=12):
+    """학습된 PPO가 관측 obs에서 정하는 '실행 비중' (합=1, 각 자산 <= 0.4). obs는 (288,) 또는 (batch, 288).
 
-    환경 step()과 같은 action_to_weights()를 쓰므로 학습 때 비중과 백테스트 비중이 같다.
-    evaluation-xai 백테스터에는 이 함수의 결과를 넘기면 된다.
+    환경 step()과 같은 action_to_weights() + rebalance()를 쓰므로 학습·백테스트·API 비중이 같다.
+    rebalance_rate < 1 로 학습한 모델이면 메타(.json)의 값을 넘겨야 한다. 현재 보유 비중은
+    관측 벡터의 마지막 n_assets 칸(환경이 관측 끝에 붙이는 현재 비중)에서 읽는다.
+    evaluation-xai 백테스터·플랫폼 /optimize 에는 이 함수의 결과를 넘기면 된다.
     """
     action, _ = model.predict(obs, deterministic=True)
-    return action_to_weights(action, max_weight)
+    target = action_to_weights(action, max_weight)
+    if rebalance_rate >= 1.0:
+        return target
+    current = np.asarray(obs, dtype=np.float64)[..., -n_assets:]
+    return rebalance(current, target, rebalance_rate, max_weight)
 
 
 def run_episode(env, action_fn, seed=42):
@@ -57,7 +65,7 @@ def run_episode(env, action_fn, seed=42):
             "portfolio_value": info["portfolio_value"],                       # 자산가치
             "drawdown": info["drawdown"],                                     # 그날의 현재 낙폭
             "turnover": info["turnover"],                                     # 회전율
-            "max_target_weight": float(info["target_weights"].max()),        # 그날 최대 자산 비중 (상한 확인용)
+            "max_target_weight": float(info["exec_weights"].max()),          # 그날 실제 최대 자산 비중 (상한 확인용)
         })
         if terminated or truncated:                                           # 종료 조건
             break

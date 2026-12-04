@@ -9,7 +9,7 @@ from stable_baselines3.common.vec_env import DummyVecEnv, VecNormalize  # 벡터
 
 from data_loader import load_walk_forward_window, resolve_data_dir   # 데이터 로더
 from environment import PortfolioEnv                                  # 강화학습 환경
-from model_meta import build_meta, save_meta                          # 모델 옆 메타 정보(JSON)
+from model_meta import add_trading_args, build_meta, save_meta, trading_tag   # 모델 메타 정보(JSON)
 from rollout import build_test_env, build_val_env, equal_weight_action_fn, run_episode, summarize
 
 ROOT = Path(__file__).resolve().parent.parent      # 프로젝트 루트
@@ -32,9 +32,11 @@ def split_for_stage(data, stage):
     raise ValueError(f"stage는 {STAGES} 중 하나여야 합니다: {stage}")
 
 
-def build_eval_env_for_stage(data, stage, lookback):
+def build_eval_env_for_stage(data, stage, lookback, rebalance_rate=1.0):
     """stage에 맞는 평가 환경 (val 또는 test 구간)."""
-    return build_val_env(data, lookback) if stage == "val" else build_test_env(data, lookback)
+    if stage == "val":
+        return build_val_env(data, lookback, rebalance_rate)
+    return build_test_env(data, lookback, rebalance_rate)
 
 
 def pick_data_dir(cli_value):
@@ -42,12 +44,16 @@ def pick_data_dir(cli_value):
     return resolve_data_dir(cli_value)
 
 
-def train_one(data, name, reward_type, mdd_lambda, seed, timesteps, lookback, stage="val", data_dir=None):
+def train_one(data, name, reward_type, mdd_lambda, seed, timesteps, lookback, stage="val", data_dir=None,
+              rebalance_rate=1.0, turnover_penalty=0.0, tag=""):
     """보상함수 한 가지로 PPO를 학습하고, stage에 맞는 평가 구간 성과를 dict로 돌려준다.
 
-    모델(.zip) 옆에 같은 이름의 .json 메타 정보(자산 순서, 관측 차원, 데이터 폴더 등)를 남긴다.
+    모델(.zip) 옆에 같은 이름의 .json 메타 정보(자산 순서, 관측 차원, 데이터 폴더, 거래 설정 등)를 남긴다.
+    rebalance_rate : 하루에 목표 비중 쪽으로 옮기는 비율 (1=전부). 학습·평가 환경 모두에 적용
+    turnover_penalty: 학습 보상에서만 빼는 회전율 벌점 계수
+    tag            : 설정 묶음 이름. 파일 이름에 붙어 예전 모델을 덮어쓰지 않는다 (예: '_rb0.2')
     """
-    run_name = f"ppo_{stage}_w{data.window}_{name}_s{seed}"               # 예: ppo_val_w1_mdd_l1.0_s42
+    run_name = f"ppo_{stage}_w{data.window}_{name}{tag}_s{seed}"          # 예: ppo_val_w1_simple_rb0.2_s42
     MODELS_DIR.mkdir(exist_ok=True)                                       # 폴더 없으면 생성
     LOGS_DIR.mkdir(exist_ok=True)
     fit_features, fit_returns = split_for_stage(data, stage)
@@ -56,6 +62,7 @@ def train_one(data, name, reward_type, mdd_lambda, seed, timesteps, lookback, st
     base_env = PortfolioEnv(
         fit_features, fit_returns,
         lookback=lookback, reward_type=reward_type, mdd_lambda=mdd_lambda, gamma=GAMMA,
+        rebalance_rate=rebalance_rate, turnover_penalty=turnover_penalty,
         random_start=True,                 # 학습 때만: 에피소드마다 시작일을 무작위로 (평가는 고정 시작)
     )
     train_env = Monitor(base_env)
@@ -85,15 +92,17 @@ def train_one(data, name, reward_type, mdd_lambda, seed, timesteps, lookback, st
     model.save(str(model_file))
     save_meta(model_file, build_meta(
         data, base_env, stage=stage, name=name, reward_type=reward_type, mdd_lambda=mdd_lambda,
-        seed=seed, timesteps=timesteps, gamma=GAMMA, data_dir=data_dir,
+        seed=seed, timesteps=timesteps, gamma=GAMMA, data_dir=data_dir, tag=tag,
     ))
 
     # ---------- 평가 구간: 학습된 정책을 '결정론적'으로 한 번 돌린다 ----------
-    eval_env = build_eval_env_for_stage(data, stage, lookback)
+    eval_env = build_eval_env_for_stage(data, stage, lookback, rebalance_rate)
     df = run_episode(eval_env, lambda obs: model.predict(obs, deterministic=True)[0])
     metrics = summarize(df)
     metrics.update({"stage": stage, "strategy": f"PPO-{name}", "reward_type": reward_type,
-                    "mdd_lambda": mdd_lambda, "window": data.window, "seed": seed, "timesteps": timesteps})
+                    "mdd_lambda": mdd_lambda, "window": data.window, "seed": seed, "timesteps": timesteps,
+                    "tag": tag, "rebalance_rate": rebalance_rate, "turnover_penalty": turnover_penalty,
+                    "val_months": data.val_months})
     return metrics
 
 
@@ -103,7 +112,8 @@ def baseline_metrics(data, lookback, stage="val"):
     df = run_episode(eval_env, equal_weight_action_fn(eval_env.n_assets))
     metrics = summarize(df)
     metrics.update({"stage": stage, "strategy": "EqualWeight", "reward_type": "-", "mdd_lambda": np.nan,
-                    "window": data.window, "seed": "-", "timesteps": 0})
+                    "window": data.window, "seed": "-", "timesteps": 0, "tag": "",
+                    "val_months": data.val_months})
     return metrics
 
 
@@ -121,18 +131,21 @@ def main():
     parser.add_argument("--lookback", type=int, default=20, help="과거 N일 수익률 윈도우 (20~60)")
     parser.add_argument("--stage", default="val", choices=STAGES,
                         help="val: fit 학습 -> val 평가(선택용, 기본) / test: 전체 재학습 -> test 평가(최종 보고용)")
+    add_trading_args(parser)
     args = parser.parse_args()
+    tag = trading_tag(args.rebalance_rate, args.turnover_penalty, args.val_months)
 
     data_dir = pick_data_dir(args.data_dir)
     print(f"데이터 폴더: {data_dir}")
-    data = load_walk_forward_window(args.window, data_dir, risk_file=args.risk_file)
+    data = load_walk_forward_window(args.window, data_dir, val_months=args.val_months, risk_file=args.risk_file)
     print(f"window {data.window}: fit {len(data.fit_features)}일 / val {len(data.val_features)}일 "
           f"/ test {len(data.test_features)}일")
 
     name = args.reward if args.reward != "mdd" else f"mdd_l{args.mdd_lambda}"
     print(f"학습 시작: {name}, {args.timesteps} 스텝, seed={args.seed}, stage={args.stage}")
     ppo = train_one(data, name, args.reward, args.mdd_lambda, args.seed, args.timesteps, args.lookback,
-                    stage=args.stage, data_dir=data_dir)
+                    stage=args.stage, data_dir=data_dir, rebalance_rate=args.rebalance_rate,
+                    turnover_penalty=args.turnover_penalty, tag=tag)
     base = baseline_metrics(data, args.lookback, stage=args.stage)
 
     print(f"\n=== {args.stage} 구간 성과 비교 ===")

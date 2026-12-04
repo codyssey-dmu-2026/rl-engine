@@ -45,6 +45,7 @@ class WindowData:
     tickers: list = field(default_factory=list)  # 자산 순서 (returns 컬럼 순서 = 행동/비중 순서)
     is_dummy: bool = False                 # make_dummy_data.py 로 만든 가짜 데이터인지
     risk_columns: list = field(default_factory=list)  # 관측에 붙인 RiskTag 컬럼 (없으면 빈 리스트)
+    val_months: int = DEFAULT_VAL_MONTHS   # 학습 구간 끝에서 검증용으로 뗀 개월 수
 
 
 def resolve_data_dir(cli_value=None):
@@ -165,4 +166,5 @@ def load_walk_forward_window(
         tickers=tickers,
         is_dummy=is_dummy,
         risk_columns=risk_columns,
+        val_months=val_months,
     )

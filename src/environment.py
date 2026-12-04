@@ -65,6 +65,25 @@ def _cap_one(weights, max_weight):
     return np.minimum(w, max_weight)                        # 부동소수 오차로 0.4000000001 되는 것 방지
 
 
+def rebalance(current, target, rate=1.0, max_weight=MAX_ASSET_WEIGHT):
+    """부분 리밸런싱: 현재 보유 비중에서 목표 비중 쪽으로 rate 만큼만 옮긴다.
+
+        실행 비중 = (1 - rate) * 현재 비중 + rate * 목표 비중   (그 뒤 상한 0.4 다시 적용)
+
+    rate=1 이면 매일 목표 비중으로 전부 옮긴다(예전 방식). rate=0.2 면 하루에 차이의 20%만 옮겨서
+    회전율(=거래비용)이 크게 줄고, 정책이 매일 흔들려도 실제 포트폴리오는 천천히 움직인다.
+    현재 비중이 비어 있으면(처음 투자, 전부 현금) 목표 비중으로 바로 들어간다.
+    (N,)과 (batch, N) 입력을 모두 받는다 -> API·SHAP에서도 같은 함수를 쓴다.
+    """
+    target = np.asarray(target, dtype=np.float64)
+    if rate >= 1.0:
+        return target
+    current = np.asarray(current, dtype=np.float64)
+    invested = current.sum(axis=-1, keepdims=True) > 0.5            # 처음(전부 현금)이면 False
+    blended = np.where(invested, (1.0 - rate) * current + rate * target, target)
+    return cap_weights(blended, max_weight)
+
+
 def action_to_weights(action, max_weight=MAX_ASSET_WEIGHT):
     """PPO 행동 -> 목표 비중 (softmax -> 상한 투영). (N,) -> (N,), (batch, N) -> (batch, N).
 
@@ -118,6 +137,8 @@ class PortfolioEnv(gym.Env):
         min_episode_days: int = 60,        # 무작위 시작 시 최소한 남겨둘 일수
         max_weight: float = MAX_ASSET_WEIGHT,  # 자산별 비중 상한 (0.4)
         gamma: float = 0.99,               # PPO 할인율과 같게: Safe-Guard 페널티를 할인 기준으로 계산
+        rebalance_rate: float = 1.0,       # 하루에 목표 비중 쪽으로 옮기는 비율 (1=전부, 0.2=20%만)
+        turnover_penalty: float = 0.0,     # 보상에서 추가로 빼는 회전율 벌점 계수 (실제 손익엔 영향 없음)
     ):
         super().__init__()                 # gym.Env 초기화 (필수)
 
@@ -172,6 +193,12 @@ class PortfolioEnv(gym.Env):
         if not 0.0 < gamma <= 1.0:
             raise ValueError(f"gamma는 (0, 1] 범위여야 합니다: {gamma}")
         self.gamma = gamma
+        if not 0.0 < rebalance_rate <= 1.0:
+            raise ValueError(f"rebalance_rate는 (0, 1] 범위여야 합니다: {rebalance_rate}")
+        if turnover_penalty < 0:
+            raise ValueError(f"turnover_penalty는 0 이상이어야 합니다: {turnover_penalty}")
+        self.rebalance_rate = rebalance_rate
+        self.turnover_penalty = turnover_penalty
 
         # ---------- 행동 공간: 자산별 점수 -> softmax로 비중 변환 ----------
         self.action_space = spaces.Box(
@@ -216,15 +243,17 @@ class PortfolioEnv(gym.Env):
 
         # ---------- 1. 행동 -> 목표 비중 (합=1, 0 <= 각 원소 <= 0.4) ----------
         target_weights = action_to_weights(action, self.max_weight)
+        # 부분 리밸런싱: 실제로는 현재 비중에서 목표 쪽으로 rebalance_rate 만큼만 옮긴다
+        exec_weights = rebalance(self.weights, target_weights, self.rebalance_rate, self.max_weight)
 
         # ---------- 2. 거래비용: 비중을 바꾼 만큼 수수료+슬리피지 ----------
-        turnover = np.abs(target_weights - self.weights).sum()  # 회전율
+        turnover = np.abs(exec_weights - self.weights).sum()    # 회전율 (실제로 옮긴 양)
         cost = turnover * (self.fee_rate + self.slippage)       # 총 거래비용(비율)
 
         # ---------- 3. 하루 진행: 다음 날 수익률로 손익 계산 ----------
         self.current_step += 1                                  # 하루 지남
         day_returns = self.simple_returns[self.current_step]    # 그날 자산별 단순수익률
-        gross_return = float(np.dot(target_weights, day_returns))  # 비용 전 포트폴리오 수익률
+        gross_return = float(np.dot(exec_weights, day_returns))  # 비용 전 포트폴리오 수익률
         net_return = gross_return - cost                        # 비용 차감 후 수익률
 
         # ---------- 4. 자산가치, 낙폭 갱신 ----------
@@ -235,7 +264,7 @@ class PortfolioEnv(gym.Env):
 
         # ---------- 5. 비중 드리프트: 하루 지나면 가격 변동으로 비중이 저절로 변한다 ----------
         # 다음 날 거래비용을 정확히 계산하려면 '목표 비중'이 아니라 '변한 비중'이 기준이어야 함
-        self.weights = (target_weights * (1.0 + day_returns) / (1.0 + gross_return)).astype(
+        self.weights = (exec_weights * (1.0 + day_returns) / (1.0 + gross_return)).astype(
             np.float32
         )
         self.return_history.append(net_return)
@@ -245,7 +274,10 @@ class PortfolioEnv(gym.Env):
         truncated = bool(self.current_step >= self.n_steps - 1) # 데이터 끝
 
         # ---------- 7. 보상 ----------
-        reward = self._compute_reward(net_return, current_drawdown)
+        # 회전율 벌점: 실제 거래비용 외에 '자주 바꾸는 것' 자체를 보상에서 한 번 더 깎는다.
+        # 보상 계산에 쓰는 수익률에서만 빼므로 자산가치·성과지표(실제 손익)는 그대로다.
+        reward_return = net_return - self.turnover_penalty * turnover
+        reward = self._compute_reward(reward_return, current_drawdown)
         if terminated:
             reward -= self._safeguard_penalty()                 # 조기 종료가 이득이 되지 않게
 
@@ -255,7 +287,8 @@ class PortfolioEnv(gym.Env):
             "drawdown": current_drawdown,                      # 현재 낙폭 (MDD = 이 값의 최댓값)
             "net_return": net_return,
             "weights": self.weights.copy(),
-            "target_weights": target_weights.copy(),            # SHAP/리포트용: 에이전트가 정한 비중 (float64, 상한 0.4)
+            "target_weights": target_weights.copy(),            # SHAP/리포트용: 에이전트가 정한 목표 비중 (상한 0.4)
+            "exec_weights": exec_weights.copy(),                # 실제로 실행한 비중 (부분 리밸런싱 반영, 상한 0.4)
             "turnover": turnover,
         }
         return self._get_observation(), reward, terminated, truncated, info

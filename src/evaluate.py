@@ -27,7 +27,7 @@ import pandas as pd                        # 결과 표
 
 from data_loader import load_walk_forward_window, resolve_data_dir
 from metrics import ALL_METRIC_NAMES, compute_metrics
-from model_meta import check_compatible, load_meta
+from model_meta import add_trading_args, check_compatible, load_meta, trading_tag
 from rollout import build_test_env, build_val_env, equal_weight_action_fn, run_episode
 
 ROOT = Path(__file__).resolve().parent.parent
@@ -74,18 +74,20 @@ def benchmark_returns(data, stage, benchmark):
     return np.expm1(returns[col].astype(np.float64))           # 로그수익률 -> 단순수익률
 
 
-def build_eval_env(data, stage, lookback):
+def build_eval_env(data, stage, lookback, rebalance_rate=1.0):
     """stage에 맞는 평가 환경 (Safe-Guard 끔, 평가 구간 전체를 돈다)."""
-    return build_val_env(data, lookback) if stage == "val" else build_test_env(data, lookback)
+    if stage == "val":
+        return build_val_env(data, lookback, rebalance_rate)
+    return build_test_env(data, lookback, rebalance_rate)
 
 
-def model_path(models_dir, stage, window, variant, seed):
+def model_path(models_dir, stage, window, variant, seed, tag=""):
     """train.train_one 이 저장하는 이름 규칙과 동일.
 
     예전 train.py 는 'mdd_l1.0' 처럼 점이 들어간 이름을 .zip 없이 저장했다(SB3가 '.0_s42'를
     확장자로 착각). 이미 학습해 둔 모델도 쓸 수 있게 .zip 없는 이름도 찾아본다.
     """
-    path = Path(models_dir) / f"ppo_{stage}_w{window}_{variant}_s{seed}.zip"
+    path = Path(models_dir) / f"ppo_{stage}_w{window}_{variant}{tag}_s{seed}.zip"
     legacy = path.with_name(path.stem)                       # .zip 뺀 이름
     return legacy if not path.exists() and legacy.is_file() else path
 
@@ -96,15 +98,15 @@ def load_ppo(path):
     return PPO.load(str(path), device="cpu")
 
 
-def run_strategy(data, stage, lookback, action_fn_factory):
+def run_strategy(data, stage, lookback, action_fn_factory, rebalance_rate=1.0):
     """전략 하나를 평가 구간에 돌려 날짜별 기록(DataFrame)을 돌려준다."""
-    env = build_eval_env(data, stage, lookback)
+    env = build_eval_env(data, stage, lookback, rebalance_rate)
     action_fn = action_fn_factory(env)
     return run_episode(env, action_fn)
 
 
 def evaluate_window(data, stage, lookback, seeds, variants, models_dir, baselines_only=False,
-                    benchmark=DEFAULT_BENCHMARK, allow_dummy=False):
+                    benchmark=DEFAULT_BENCHMARK, allow_dummy=False, rebalance_rate=1.0, tag=""):
     """한 윈도우의 모든 전략을 돌린다. (날짜별 기록 list, 없는 모델 경로 list)"""
     frames, missing = [], []
     bench = None if benchmark == "EqualWeight" else benchmark_returns(data, stage, benchmark)
@@ -131,7 +133,7 @@ def evaluate_window(data, stage, lookback, seeds, variants, models_dir, baseline
 
     for seed in seeds:
         for v in variants:
-            path = model_path(models_dir, stage, data.window, v["name"], seed)
+            path = model_path(models_dir, stage, data.window, v["name"], seed, tag)
             if not path.exists():
                 missing.append(path)
                 continue
@@ -139,10 +141,12 @@ def evaluate_window(data, stage, lookback, seeds, variants, models_dir, baseline
             if meta is None:
                 print(f"  [경고] {path.name}: 메타 정보(.json)가 없는 예전 모델 -> 자산 순서 검사를 못 함")
             else:
-                check_compatible(meta, data, build_eval_env(data, stage, lookback), allow_dummy=allow_dummy)
+                check_compatible(meta, data, build_eval_env(data, stage, lookback, rebalance_rate),
+                                 allow_dummy=allow_dummy)
             model = load_ppo(path)
             df = run_strategy(data, stage, lookback,
-                              lambda env, m=model: (lambda obs: m.predict(obs, deterministic=True)[0]))
+                              lambda env, m=model: (lambda obs: m.predict(obs, deterministic=True)[0]),
+                              rebalance_rate)
             add(df, f"PPO-{v['name']}", seed, v["reward_type"], v["mdd_lambda"])
     return frames, missing
 
@@ -198,7 +202,9 @@ def main():
     parser.add_argument("--only", nargs="+", default=None, help="일부 변형만 (예: --only simple mdd_l1.0)")
     parser.add_argument("--baselines-only", action="store_true", help="PPO 모델 없이 기준선만 평가")
     parser.add_argument("--out-dir", default=str(MODELS_DIR), help="결과 CSV 저장 폴더")
+    add_trading_args(parser)                                 # 학습 때와 같은 값을 줘야 모델 파일을 찾는다
     args = parser.parse_args()
+    tag = trading_tag(args.rebalance_rate, args.turnover_penalty, args.val_months)
 
     data_dir = pick_data_dir(args.data_dir)
     variants = [v for v in PPO_VARIANTS if args.only is None or v["name"] in args.only]
@@ -207,10 +213,11 @@ def main():
 
     frames, missing = [], []
     for window in args.windows:
-        data = load_walk_forward_window(window, data_dir, risk_file=args.risk_file)
+        data = load_walk_forward_window(window, data_dir, val_months=args.val_months, risk_file=args.risk_file)
         f, m = evaluate_window(data, args.stage, args.lookback, args.seeds, variants,
                                args.models_dir, args.baselines_only, args.benchmark,
-                               allow_dummy=args.allow_dummy or data.is_dummy)
+                               allow_dummy=args.allow_dummy or data.is_dummy,
+                               rebalance_rate=args.rebalance_rate, tag=tag)
         frames += f
         missing += m
         print(f"  window {window}: 전략 {len(f)}개 평가 (없는 모델 {len(m)}개)")
@@ -230,12 +237,12 @@ def main():
 
     out_dir = Path(args.out_dir)
     out_dir.mkdir(parents=True, exist_ok=True)
-    by_window.to_csv(out_dir / f"eval_{args.stage}_windows.csv", index=False)
-    walkforward.to_csv(out_dir / f"eval_{args.stage}_walkforward.csv", index=False)
-    summary.to_csv(out_dir / f"eval_{args.stage}_summary.csv", index=False)
+    by_window.to_csv(out_dir / f"eval_{args.stage}{tag}_windows.csv", index=False)
+    walkforward.to_csv(out_dir / f"eval_{args.stage}{tag}_walkforward.csv", index=False)
+    summary.to_csv(out_dir / f"eval_{args.stage}{tag}_summary.csv", index=False)
     daily.reset_index()[["date", "window", "strategy", "seed", "net_return", "benchmark_return",
                          "portfolio_value", "drawdown", "turnover", "max_target_weight"]] \
-        .to_csv(out_dir / f"eval_{args.stage}_daily.csv", index=False)
+        .to_csv(out_dir / f"eval_{args.stage}{tag}_daily.csv", index=False)
 
     show = ["strategy", "seed", "days", "cum_return", "cagr", "sharpe", "sortino", "max_mdd",
             "calmar", "cvar_95", "alpha", "beta", "information_ratio", "avg_turnover"]
@@ -254,7 +261,7 @@ def main():
         print(f"\n[경고] 모델 {len(missing)}개가 없어 건너뜀. 예: {missing[0].name}")
         print(f"  먼저 학습: python train_compare.py --stage {args.stage} "
               f"--windows {' '.join(map(str, args.windows))} --seeds {' '.join(map(str, args.seeds))}")
-    print(f"\n결과 저장: {out_dir}/eval_{args.stage}_*.csv")
+    print(f"\n결과 저장: {out_dir}/eval_{args.stage}{tag}_*.csv")
 
 
 if __name__ == "__main__":

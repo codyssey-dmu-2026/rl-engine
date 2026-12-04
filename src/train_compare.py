@@ -19,6 +19,7 @@ import time                                # 실험별 소요 시간 출력
 import pandas as pd                        # 결과 표
 
 from data_loader import load_walk_forward_window
+from model_meta import add_trading_args, trading_tag
 from train import MODELS_DIR, STAGES, baseline_metrics, pick_data_dir, train_one
 
 # 명세 요구사항: 보상함수 최소 3종. 변형 3은 lambda 3개로 공격적~방어적 비교
@@ -45,15 +46,20 @@ def main():
     parser.add_argument("--timesteps", type=int, default=100_000, help="실험당 학습 스텝 (명세: 10만 이상)")
     parser.add_argument("--lookback", type=int, default=20)
     parser.add_argument("--only", nargs="+", default=None, help="일부 변형만 (예: --only simple mdd_l1.0)")
+    parser.add_argument("--out", default=None, help="결과 CSV 경로 (기본: models/compare_{stage}{꼬리표}.csv)")
+    add_trading_args(parser)
     args = parser.parse_args()
+    tag = trading_tag(args.rebalance_rate, args.turnover_penalty, args.val_months)
 
     experiments = [e for e in EXPERIMENTS if args.only is None or e["name"] in args.only]
     data_dir = pick_data_dir(args.data_dir)
     print(f"데이터 폴더: {data_dir} | stage={args.stage} | windows={args.windows} | seeds={args.seeds}")
+    print(f"거래 설정: rebalance_rate={args.rebalance_rate}, turnover_penalty={args.turnover_penalty}, "
+          f"val_months={args.val_months}, timesteps={args.timesteps} | 파일 꼬리표 '{tag}'")
 
     rows = []
     for window in args.windows:
-        data = load_walk_forward_window(window, data_dir, risk_file=args.risk_file)
+        data = load_walk_forward_window(window, data_dir, val_months=args.val_months, risk_file=args.risk_file)
         print(f"\nwindow {window}: fit {len(data.fit_features)}일 / val {len(data.val_features)}일 "
               f"(val 시작 {data.val_start}) / test {len(data.test_features)}일")
         rows.append(baseline_metrics(data, args.lookback, stage=args.stage))     # 동일가중 기준선
@@ -61,14 +67,17 @@ def main():
             for exp in experiments:
                 t0 = time.time()
                 m = train_one(data, exp["name"], exp["reward_type"], exp["mdd_lambda"],
-                              seed, args.timesteps, args.lookback, stage=args.stage, data_dir=data_dir)
+                              seed, args.timesteps, args.lookback, stage=args.stage, data_dir=data_dir,
+                              rebalance_rate=args.rebalance_rate, turnover_penalty=args.turnover_penalty,
+                              tag=tag)
                 rows.append(m)
                 print(f"  {m['strategy']:>14} s{seed} | 누적 {m['cum_return']:+.2%} | 샤프 {m['sharpe']:+.2f} | "
-                      f"MDD {m['max_mdd']:.2%} | 최대비중 {m['max_weight']:.3f} | {time.time() - t0:.0f}s")
+                      f"MDD {m['max_mdd']:.2%} | 회전율 {m['avg_turnover']:.3f} | 최대비중 {m['max_weight']:.3f} | "
+                      f"{time.time() - t0:.0f}s")
 
     results = pd.DataFrame(rows)
     MODELS_DIR.mkdir(exist_ok=True)
-    out = MODELS_DIR / f"compare_{args.stage}.csv"
+    out = args.out or MODELS_DIR / f"compare_{args.stage}{tag}.csv"
     results.to_csv(out, index=False)
 
     print(f"\n=== {args.stage} 구간 결과 ===")

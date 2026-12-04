@@ -17,8 +17,8 @@ import data_loader
 import make_dummy_data
 from data_loader import load_walk_forward_window, resolve_data_dir
 from environment import (MAX_ASSET_WEIGHT, REWARD_TYPES, PortfolioEnv, action_to_weights,
-                         cap_weights, weights_to_action)
-from model_meta import build_meta, check_compatible
+                         cap_weights, rebalance, weights_to_action)
+from model_meta import build_meta, check_compatible, trading_tag
 
 try:
     from stable_baselines3.common.env_checker import check_env   # SB3 규격 검사 (권장)
@@ -194,6 +194,69 @@ def test_batch_actions_for_shap():
         assert np.allclose(action_to_weights(weights_to_action(w)), w, atol=1e-6)
     with pytest.raises(ValueError):
         action_to_weights(np.zeros((2, 3, 12)))
+
+
+# ---------------------------------------------------------------------------
+# 3-1. 회전율 줄이기: 부분 리밸런싱, 회전율 벌점
+# ---------------------------------------------------------------------------
+def test_rebalance_moves_part_of_the_way():
+    cur = np.array([0.4, 0.4, 0.2] + [0.0] * 9)
+    tgt = np.full(12, 1 / 12)
+    w = rebalance(cur, tgt, 0.25)
+    assert np.allclose(w, 0.75 * cur + 0.25 * tgt) and abs(w.sum() - 1) < 1e-9
+    assert np.allclose(rebalance(cur, tgt, 1.0), tgt)              # rate=1 이면 예전과 같음
+    assert np.allclose(rebalance(np.zeros(12), tgt, 0.25), tgt)    # 처음(전부 현금)이면 목표로 바로
+    batch = rebalance(np.stack([cur, np.zeros(12)]), np.stack([tgt, tgt]), 0.25)
+    assert batch.shape == (2, 12) and np.allclose(batch[1], tgt)
+
+
+def test_partial_rebalance_cuts_turnover(data):
+    """같은 랜덤 행동이라도 rebalance_rate=0.2 면 회전율이 크게 준다."""
+    def avg_turnover(rate):
+        env = make_env(data, rebalance_rate=rate)
+        env.reset(seed=0)
+        env.action_space.seed(0)
+        t = []
+        for _ in range(200):
+            _, _, term, trunc, info = env.step(env.action_space.sample())
+            t.append(info["turnover"])
+            assert info["exec_weights"].max() <= MAX_ASSET_WEIGHT
+            if term or trunc:
+                break
+        return np.mean(t[1:])                                    # 첫날(현금 -> 투자)은 제외
+    assert avg_turnover(0.2) < 0.35 * avg_turnover(1.0)
+
+
+def test_turnover_penalty_only_changes_reward(data):
+    """회전율 벌점은 보상만 깎고 실제 손익(자산가치)은 그대로다."""
+    a, b = make_env(data), make_env(data, turnover_penalty=0.01)
+    a.reset(seed=0), b.reset(seed=0)
+    for act in np.random.default_rng(0).normal(0, 3, (20, 12)):
+        _, ra, _, _, ia = a.step(act)
+        _, rb, _, _, ib = b.step(act)
+        assert ia["portfolio_value"] == ib["portfolio_value"]
+        assert np.isclose(ra - rb, 0.01 * ia["turnover"])
+
+
+def test_predict_weights_matches_env(data):
+    """API용 predict_weights 가 환경이 실제로 실행한 비중과 같다 (부분 리밸런싱 포함)."""
+    from rollout import predict_weights
+
+    class FakeModel:                                             # 관측 앞부분으로 행동을 만드는 가짜 정책
+        def predict(self, obs, deterministic=True):
+            return np.asarray(obs)[..., :12] * 3.0, None
+
+    env = make_env(data, rebalance_rate=0.3)
+    obs, _ = env.reset(seed=0)
+    for _ in range(10):
+        w = predict_weights(FakeModel(), obs, rebalance_rate=0.3)
+        obs, _, _, _, info = env.step(FakeModel().predict(obs)[0])
+        assert np.allclose(w, info["exec_weights"], atol=1e-6)
+
+
+def test_trading_tag_names():
+    assert trading_tag() == ""                                   # 기본값이면 예전 파일 이름 그대로
+    assert trading_tag(0.2, 0.002, 12) == "_rb0.2_tp0.002_v12"
 
 
 # ---------------------------------------------------------------------------
