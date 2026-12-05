@@ -254,6 +254,29 @@ def test_predict_weights_matches_env(data):
         assert np.allclose(w, info["exec_weights"], atol=1e-6)
 
 
+def test_ensemble_blend_with_equal_weight(data):
+    """시드 평균 + 동일가중 섞기: 합=1, 상한 지킴, alpha=0 이면 동일가중, 환경에 넣으면 같은 목표로 간다."""
+    from ensemble import ensemble_action_fn, ensemble_target_weights
+
+    class Fake:
+        def __init__(self, k):
+            self.k = k
+
+        def predict(self, obs, deterministic=True):
+            a = np.full(12, -5.0)
+            a[self.k] = 5.0                                      # 모델마다 다른 자산에 몰빵
+            return a, None
+
+    models = [Fake(0), Fake(1)]
+    obs = np.zeros(10)
+    w = ensemble_target_weights(models, obs, alpha=1.0)
+    assert abs(w.sum() - 1) < 1e-9 and w.max() <= MAX_ASSET_WEIGHT and abs(w[0] - w[1]) < 1e-9
+    assert np.allclose(ensemble_target_weights(models, obs, alpha=0.0), 1 / 12)
+    half = ensemble_target_weights(models, obs, alpha=0.5)
+    assert np.allclose(half, 0.5 * w + 0.5 / 12)
+    assert np.allclose(action_to_weights(ensemble_action_fn(models, 0.5)(obs)), half, atol=1e-6)
+
+
 def test_trading_tag_names():
     assert trading_tag() == ""                                   # 기본값이면 예전 파일 이름 그대로
     assert trading_tag(0.2, 0.002, 12) == "_rb0.2_tp0.002_v12"
